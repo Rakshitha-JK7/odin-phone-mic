@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ODIN phone mic</title>
+<style>
+  :root{
+    --paper:#eef1f5; --ink:#14213d; --mute:#5b6783; --line:#cdd5e2;
+    --card:#ffffff; --accent:#2446d6; --accent-ink:#ffffff;
+    --ok:#157347; --bad:#b42318;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    background:var(--paper); color:var(--ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    line-height:1.45; padding:20px 16px 40px;
+    padding-top:max(20px, env(safe-area-inset-top));
+    padding-bottom:max(40px, env(safe-area-inset-bottom));
+  }
+  main{max-width:460px; margin:0 auto}
+  h1{font-size:1.5rem; margin:0 0 2px; letter-spacing:-0.01em}
+  .lead{color:var(--mute); margin:0 0 18px; font-size:.95rem}
+  .panel{background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:14px}
+  .status{display:flex; align-items:center; gap:10px; font-weight:600}
+  .dot{width:12px; height:12px; border-radius:50%; background:var(--line); flex:none}
+  .dot.on{background:var(--ok)}
+  .dot.busy{background:var(--accent)}
+  .dot.err{background:var(--bad)}
+  .meter{height:44px; border-radius:6px; background:#e3e8f0; margin:14px 0 4px; position:relative; overflow:hidden}
+  .meter>i{position:absolute; inset:0 auto 0 0; width:0%; background:var(--accent); transition:width 70ms linear}
+  .meter>b{position:absolute; top:0; bottom:0; width:3px; background:var(--ink); left:0%; transition:left 70ms linear}
+  .meter-label{font-size:.8rem; color:var(--mute); display:flex; justify-content:space-between}
+  button{
+    width:100%; min-height:52px; border:0; border-radius:8px; font:inherit; font-weight:700; font-size:1.05rem;
+    background:var(--accent); color:var(--accent-ink); cursor:pointer; margin-top:14px;
+  }
+  button.stop{background:var(--ink)}
+  button:disabled{opacity:.45; cursor:not-allowed}
+  button:focus-visible, input:focus-visible{outline:3px solid #8fa5ff; outline-offset:2px}
+  label{display:block; font-weight:600; margin-top:4px}
+  input[type=range]{width:100%; margin:8px 0 0}
+  .row{display:flex; justify-content:space-between; font-size:.9rem; color:var(--mute)}
+  dl{display:grid; grid-template-columns:1fr auto; gap:6px 12px; margin:0; font-variant-numeric:tabular-nums}
+  dt{color:var(--mute)} dd{margin:0; font-weight:600; text-align:right}
+  .msg{font-size:.9rem; margin:10px 0 0; min-height:1.3em}
+  .msg.err{color:var(--bad)}
+  ol{margin:0; padding-left:1.2em; color:var(--mute); font-size:.9rem}
+  .hidden{display:none}
+  @media (prefers-reduced-motion:reduce){ .meter>i,.meter>b{transition:none} }
+</style>
+</head>
+<body>
+<main>
+  <h1>ODIN phone mic</h1>
+  <p class="lead">Sends this phone’s microphone to the ESP32-S3 over Bluetooth LE.</p>
+
+  <section class="panel" id="unsupported" hidden>
+    <strong>This page cannot run here.</strong>
+    <p class="msg err" id="unsupportedWhy"></p>
+  </section>
+
+  <section class="panel" id="main">
+    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Not connected</span></div>
+
+    <div class="meter" aria-hidden="true"><i id="lvl"></i><b id="peak"></b></div>
+    <div class="meter-label"><span>Mic level</span><span id="lvlNum">0%</span></div>
+
+    <button id="mainBtn" type="button">Connect to ODIN-MIC</button>
+    <p class="msg" id="msg" role="status"></p>
+  </section>
+
+  <section class="panel">
+    <label for="gain">Mic gain <span id="gainNum">1.0×</span></label>
+    <input id="gain" type="range" min="0.5" max="6" step="0.1" value="1">
+    <div class="row"><span>quieter</span><span>louder</span></div>
+  </section>
+
+  <section class="panel">
+    <dl>
+      <dt>Packets sent</dt><dd id="sSent">0</dd>
+      <dt>Packets dropped</dt><dd id="sDrop">0</dd>
+      <dt>Packet size</dt><dd id="sSize">–</dd>
+      <dt>ESP32 first-pass score</dt><dd id="eFp">–</dd>
+      <dt>ESP32 confidence</dt><dd id="eConf">–</dd>
+      <dt>ESP32 wake detections</dt><dd id="eDet">–</dd>
+    </dl>
+  </section>
+
+  <section class="panel">
+    <ol>
+      <li>Turn Bluetooth and Location on, and power the ESP32.</li>
+      <li>Tap Connect and choose ODIN-MIC.</li>
+      <li>Tap Start streaming and allow the microphone.</li>
+      <li>Keep this page open and the screen on while you speak.</li>
+    </ol>
+  </section>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const SERVICE_UUID = 0xABF0;
+  const AUDIO_UUID   = 0xABF1;
+  const STATUS_UUID  = 0xABF2;
+  const DEVICE_NAME  = "ODIN-MIC";
+  const SAMPLE_RATE  = 16000;
+  const MAX_QUEUE    = 50;
+
+  const $ = id => document.getElementById(id);
+  const el = {
+    dot:$("dot"), status:$("statusText"), btn:$("mainBtn"), msg:$("msg"),
+    lvl:$("lvl"), peak:$("peak"), lvlNum:$("lvlNum"),
+    gain:$("gain"), gainNum:$("gainNum"),
+    sent:$("sSent"), drop:$("sDrop"), size:$("sSize"),
+    fp:$("eFp"), conf:$("eConf"), det:$("eDet")
+  };
+
+  // ---- support check -------------------------------------------------
+  const why = [];
+  if (!window.isSecureContext) why.push("Open this page over https:// (Bluetooth and microphone need a secure page).");
+  if (!navigator.bluetooth)    why.push("Web Bluetooth is missing. Use Chrome on Android (on iPhone use the Bluefy browser).");
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) why.push("Microphone access is not available in this browser.");
+  if (why.length) {
+    $("main").hidden = true;
+    $("unsupported").hidden = false;
+    $("unsupportedWhy").textContent = why.join(" ");
+    return;
+  }
+
+  // ---- state ---------------------------------------------------------
+  let device = null, audioChr = null, statusChr = null;
+  let ctx = null, stream = null, node = null, wakeLock = null;
+  let state = "idle";                 // idle | connected | streaming
+  let gain = 1.0;
+  let blockSamples = 240;             // 480 bytes
+  let pend = new Int16Array(0);
+  const queue = [];
+  let pumping = false, sentCount = 0, dropCount = 0, errRun = 0, peakHold = 0;
+
+  function setStatus(text, kind) {
+    el.status.textContent = text;
+    el.dot.className = "dot" + (kind ? " " + kind : "");
+  }
+  function say(text, isErr) {
+    el.msg.textContent = text || "";
+    el.msg.className = "msg" + (isErr ? " err" : "");
+  }
+  function updateButton() {
+    el.btn.disabled = false;
+    el.btn.className = "";
+    if (state === "idle")           el.btn.textContent = "Connect to ODIN-MIC";
+    else if (state === "connected") el.btn.textContent = "Start streaming";
+    else { el.btn.textContent = "Stop streaming"; el.btn.className = "stop"; }
+  }
+  function updateStats() {
+    el.sent.textContent = sentCount;
+    el.drop.textContent = dropCount;
+    el.size.textContent = (blockSamples * 2) + " bytes";
+  }
+
+  el.gain.addEventListener("input", () => {
+    gain = parseFloat(el.gain.value);
+    el.gainNum.textContent = gain.toFixed(1) + "×";
+  });
+
+  // ---- bluetooth -----------------------------------------------------
+  async function connect() {
+    setStatus("Choose ODIN-MIC in the list…", "busy");
+    say("");
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: DEVICE_NAME }],
+      optionalServices: [SERVICE_UUID]
+    });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+    await openGatt();
+  }
+
+  async function openGatt() {
+    setStatus("Connecting…", "busy");
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE_UUID);
+    audioChr = await svc.getCharacteristic(AUDIO_UUID);
+    try { statusChr = await svc.getCharacteristic(STATUS_UUID); } catch { statusChr = null; }
+    state = "connected";
+    setStatus("Connected to " + (device.name || DEVICE_NAME), "on");
+    updateButton();
+    updateStats();
+  }
+
+  function onDisconnected() {
+    const wasStreaming = state === "streaming";
+    stopAudio();
+    audioChr = statusChr = null;
+    state = "idle";
+    setStatus("Bluetooth disconnected", "err");
+    say(wasStreaming
+      ? "Connection lost. Move the phone closer to the ESP32, then tap Connect."
+      : "Disconnected from the ESP32.", true);
+    updateButton();
+    // try a quiet reconnect to the same device
+    if (device && device.gatt) {
+      setTimeout(async () => {
+        if (state !== "idle") return;
+        try { await openGatt(); say("Reconnected. Tap Start streaming."); } catch { /* user can tap Connect */ }
+      }, 1500);
+    }
+  }
+
+  // ---- sender queue --------------------------------------------------
+  function enqueue(buf) {
+    if (queue.length >= MAX_QUEUE) { queue.shift(); dropCount++; }
+    queue.push(buf);
+    pump();
+  }
+
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (queue.length && audioChr && state === "streaming") {
+        const b = queue.shift();
+        try {
+          if (audioChr.writeValueWithoutResponse) await audioChr.writeValueWithoutResponse(b);
+          else await audioChr.writeValue(b);
+          sentCount++;
+          errRun = 0;
+          if (sentCount % 100 === 0) { updateStats(); readEsp(); }
+        } catch (e) {
+          if (!device || !device.gatt.connected) break;
+          errRun++;
+          if (errRun >= 3 && blockSamples > 40) {
+            blockSamples = Math.max(40, Math.floor(blockSamples / 2));
+            queue.length = 0; pend = new Int16Array(0); errRun = 0;
+            say("Writes failed, so packets were made smaller (" + (blockSamples * 2) + " bytes).");
+            updateStats();
+          }
+        }
+      }
+    } finally { pumping = false; }
+  }
+
+  async function readEsp() {
+    if (!statusChr) return;
+    try {
+      const dv = await statusChr.readValue();
+      const j = JSON.parse(new TextDecoder().decode(dv));
+      el.fp.textContent   = Number(j.fp).toFixed(3);
+      el.conf.textContent = Number(j.conf).toFixed(3);
+      el.det.textContent  = String(j.det);
+    } catch { /* ignore a missed read */ }
+  }
+
+  // ---- microphone ----------------------------------------------------
+  const WORKLET = `
+    class Tap extends AudioWorkletProcessor {
+      process(inputs) {
+        const ch = inputs[0] && inputs[0][0];
+        if (ch) this.port.postMessage(ch.slice(0));
+        return true;
+      }
+    }
+    registerProcessor("pcm-tap", Tap);`;
+
+  async function startAudio() {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SAMPLE_RATE });
+    if (ctx.state === "suspended") await ctx.resume();
+
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+    await ctx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+
+    const src = ctx.createMediaStreamSource(stream);
+    node = new AudioWorkletNode(ctx, "pcm-tap");
+    node.port.onmessage = e => onFrame(e.data);
+    const mute = ctx.createGain();      // keeps the graph running without playing the mic back
+    mute.gain.value = 0;
+    src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+
+    if (ctx.sampleRate !== SAMPLE_RATE) {
+      say("This phone runs audio at " + ctx.sampleRate + " Hz, not 16000 Hz. Wake-word accuracy may suffer.", true);
+    }
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch { wakeLock = null; }
+  }
+
+  function stopAudio() {
+    try { if (node) { node.port.onmessage = null; node.disconnect(); } } catch {}
+    try { if (stream) stream.getTracks().forEach(t => t.stop()); } catch {}
+    try { if (ctx) ctx.close(); } catch {}
+    try { if (wakeLock) wakeLock.release(); } catch {}
+    node = stream = ctx = wakeLock = null;
+    queue.length = 0;
+    pend = new Int16Array(0);
+    el.lvl.style.width = "0%"; el.peak.style.left = "0%"; el.lvlNum.textContent = "0%";
+  }
+
+  function onFrame(f32) {
+    const n = f32.length;
+    const i16 = new Int16Array(n);
+    let sq = 0;
+    for (let i = 0; i < n; i++) {
+      let v = f32[i] * gain;
+      if (v > 1) v = 1; else if (v < -1) v = -1;
+      sq += v * v;
+      i16[i] = Math.round(v * 32767);
+    }
+    // level meter (RMS on a gentle log-ish curve so quiet speech is visible)
+    const rms = Math.sqrt(sq / n);
+    const pct = Math.min(100, Math.round(Math.sqrt(rms) * 160));
+    peakHold = Math.max(pct, peakHold - 2);
+    el.lvl.style.width = pct + "%";
+    el.peak.style.left = Math.min(99, peakHold) + "%";
+    el.lvlNum.textContent = pct + "%";
+
+    const merged = new Int16Array(pend.length + n);
+    merged.set(pend, 0); merged.set(i16, pend.length);
+    let off = 0;
+    while (merged.length - off >= blockSamples) {
+      const out = merged.slice(off, off + blockSamples);   // little-endian on all phones
+      enqueue(out.buffer);
+      off += blockSamples;
+    }
+    pend = merged.slice(off);
+  }
+
+  // ---- main button ---------------------------------------------------
+  el.btn.addEventListener("click", async () => {
+    el.btn.disabled = true;
+    try {
+      if (state === "idle") {
+        if (device && device.gatt && !device.gatt.connected) {
+          try { await openGatt(); } catch { await connect(); }
+        } else {
+          await connect();
+        }
+        say("Connected. Tap Start streaming.");
+      } else if (state === "connected") {
+        await startAudio();
+        sentCount = 0; dropCount = 0; errRun = 0;
+        state = "streaming";
+        setStatus("Streaming mic to ESP32", "on");
+        say("Say “ODIN” near the phone.");
+        updateStats();
+      } else {
+        stopAudio();
+        state = "connected";
+        setStatus("Connected to " + (device.name || DEVICE_NAME), "on");
+        say("Streaming stopped.");
+      }
+    } catch (e) {
+      stopAudio();
+      if (state === "streaming") state = "connected";
+      const cancelled = e && (e.name === "NotFoundError");
+      const denied = e && (e.name === "NotAllowedError");
+      if (cancelled) { setStatus("Not connected", ""); say("No device chosen. Make sure the ESP32 is on and advertising ODIN-MIC.", true); }
+      else if (denied) { setStatus(state === "connected" ? "Connected" : "Not connected", state === "connected" ? "on" : ""); say("Permission was denied. Allow microphone and Bluetooth for this site.", true); }
+      else { setStatus("Error", "err"); say((e && e.message) ? e.message : "Something went wrong.", true); }
+    } finally {
+      updateButton();
+    }
+  });
+
+  // re-acquire screen wake lock when the tab comes back to the foreground
+  document.addEventListener("visibilitychange", async () => {
+    if (document.visibilityState === "visible" && state === "streaming" && !wakeLock) {
+      try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+    }
+  });
+
+  updateButton();
+  updateStats();
+  setStatus("Not connected", "");
+})();
+</script>
+</body>
+</html>
